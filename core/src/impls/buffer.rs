@@ -666,7 +666,7 @@ mod tests {
         static RELEASED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Zero filled heap memory instead of a device mapping
+    /// Heap memory filled with a known pattern instead of a device mapping
     #[derive(Debug, Clone, Copy)]
     struct Heap;
 
