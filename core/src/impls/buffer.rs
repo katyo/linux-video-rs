@@ -496,6 +496,16 @@ impl<Dir, Met: Method> Internal<QueueData<Dir, Met>> {
                 format!("driver returned buffer {} which is still in use", index),
             ));
         }
+        // do not hold this lock while locking a buffer, other paths lock in the opposite order
+        let listed = self.dequeued.lock().contains(&buffer.index);
+        if listed {
+            // only a queued buffer can be returned by the driver, and
+            // queueing removes it from the dequeued list
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("driver returned buffer {} which is not queued", index),
+            ));
+        }
         buffer_ref.lock().reuse(buffer);
         self.dequeued.lock().push_back(index as _);
         Ok(BufferRef::new(buffer_ref))
@@ -816,6 +826,19 @@ mod tests {
         queue.claim(buffer(1, 16, 0)).unwrap();
         drop(held);
         queue.claim(buffer(0, 16, 2)).unwrap();
+    }
+
+    #[test]
+    fn buffer_returned_twice_is_an_error() {
+        let queue = queue::<In>(2, 16);
+
+        drop(queue.claim(buffer(1, 16, 1)).unwrap());
+
+        // the buffer was not queued again, so the driver cannot return it
+        let err = queue.claim(buffer(1, 16, 2)).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(queue.buffers[1].lock().len(), 1);
+        assert_eq!(queue.dequeued.lock().len(), 1);
     }
 
     #[test]
