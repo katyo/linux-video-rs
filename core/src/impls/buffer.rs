@@ -253,10 +253,19 @@ impl<Met: Method> BufferState<Met> {
     }
 
     fn enqueue(&mut self, fd: RawFd) -> Result<()> {
-        // update buffer data
-        Met::update(&mut self.buffer, self.pointer);
+        self.prepare();
         // add buffer to queue
         self.buffer.queue(fd)
+    }
+
+    /// Update buffer before enqueueing
+    fn prepare(&mut self) {
+        // the `length` returned by the driver on dequeue is not trusted: the
+        // driver must be told the size of the memory which is really owned
+        // (e.g. userptr buffers are written by the driver up to this length)
+        self.buffer.length = self.mapped_len as _;
+        // update buffer data
+        Met::update(&mut self.buffer, self.pointer);
     }
 
     fn reuse(&mut self, buffer: Internal<Buffer>) {
@@ -464,6 +473,8 @@ impl<Dir, Met: Method> Internal<QueueData<Dir, Met>> {
     /// Take over a buffer which was returned by the driver
     ///
     /// The index comes from the driver, so it is validated rather than trusted.
+    /// On error the queue state is left untouched: the driver already gave the
+    /// buffer back, but it is not tracked as dequeued.
     fn claim(&self, buffer: Internal<Buffer>) -> Result<BufferRef<Dir, Met>> {
         let index = buffer.index as usize;
         let buffer_ref = self.buffers.get(index).ok_or_else(|| {
@@ -826,6 +837,19 @@ mod tests {
         }
 
         assert_eq!(RELEASED.with(|released| released.borrow().clone()), [16]);
+    }
+
+    #[test]
+    fn enqueue_describes_the_mapping_to_the_driver() {
+        let queue = queue::<In>(1, 16);
+
+        // driver reports a larger `length` than was mapped
+        drop(queue.claim(buffer(0, 1 << 20, 0)).unwrap());
+
+        let mut state = queue.buffers[0].lock();
+        assert_eq!(state.length(), 1 << 20);
+        state.prepare();
+        assert_eq!(state.length(), 16);
     }
 
     #[test]
