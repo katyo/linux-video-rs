@@ -5,11 +5,7 @@ use crate::{
     ContentType, Direction, DirectionImpl, Error, In, Internal, IsTimestamp, MethodImpl, Out,
     Result,
 };
-use core::{
-    marker::PhantomData,
-    mem::{ManuallyDrop, MaybeUninit},
-    num::NonZeroUsize,
-};
+use core::{marker::PhantomData, mem::MaybeUninit, num::NonZeroUsize};
 use getset::CopyGetters;
 use std::{
     collections::VecDeque,
@@ -190,18 +186,17 @@ impl Method for UserPtr {
 
 impl MethodImpl for UserPtr {
     fn init(buffer: &Buffer, _fd: RawFd) -> Result<*mut u8> {
-        let mut buffer = Vec::<u8>::with_capacity(buffer.length as _);
+        // zeroed, so that the memory is initialized when exposed as a slice
+        let data = vec![0u8; buffer.length as usize].into_boxed_slice();
 
-        let pointer = buffer.as_mut_ptr();
-
-        let _ = ManuallyDrop::new(buffer);
-
-        Ok(pointer)
+        Ok(Box::into_raw(data) as *mut u8)
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     fn done(buffer: &Buffer, pointer: *mut u8) {
-        let _ = unsafe { Vec::<u8>::from_raw_parts(pointer, 0, buffer.length as _) };
+        let data = core::ptr::slice_from_raw_parts_mut(pointer, buffer.length as usize);
+
+        drop(unsafe { Box::from_raw(data) });
     }
 
     fn update(buffer: &mut Buffer, pointer: *mut u8) {
@@ -605,7 +600,8 @@ impl<'r, Met: Method> core::ops::DerefMut for BufferData<'r, Out, Met> {
 
 impl<'r, Dir, Met: Method> AsRef<[u8]> for BufferData<'r, Dir, Met> {
     fn as_ref(&self) -> &[u8] {
-        // `len()` never exceeds the mapped length
+        // `len()` never exceeds the mapped length, and the mapping is initialized
+        // (device memory for mmap, zeroed allocation for userptr)
         unsafe { core::slice::from_raw_parts(self.data.pointer, self.len()) }
     }
 }
@@ -635,7 +631,10 @@ impl<'r, Dir, Met: Method> BufferData<'r, Dir, Met> {
     /// Get used data of buffer in bytes
     ///
     /// The value reported by the driver (`bytes_used`) is clamped to the
-    /// [capacity](Self::capacity), so it is always safe to use as a slice length.
+    /// [capacity](Self::capacity), so it never exceeds the memory which is mapped.
+    /// The content is whatever the driver or the user wrote, it is not
+    /// guaranteed that all of it is meaningful.
+    ///
     /// The raw driver value is still available through `Buffer::bytes_used`.
     pub fn len(&self) -> usize {
         self.data.len()
@@ -857,6 +856,16 @@ mod tests {
         // the queue call itself fails on the invalid descriptor, after the update
         assert!(state.enqueue(-1).is_err());
         assert_eq!(state.length(), 16);
+    }
+
+    #[test]
+    fn userptr_memory_is_zeroed() {
+        let pointer = UserPtr::init(&buffer(0, 16, 0), -1).unwrap();
+
+        let data = unsafe { core::slice::from_raw_parts(pointer, 16) };
+        assert_eq!(data, &[0; 16]);
+
+        UserPtr::done(&buffer(0, 16, 0), pointer);
     }
 
     #[test]
