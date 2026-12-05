@@ -2,7 +2,8 @@ use crate::{
     calls,
     safe_ref::{Lock, Mut, Ref},
     types::*,
-    ContentType, Direction, DirectionImpl, In, Internal, IsTimestamp, MethodImpl, Out, Result,
+    ContentType, Direction, DirectionImpl, Error, In, Internal, IsTimestamp, MethodImpl, Out,
+    Result,
 };
 use core::{
     marker::PhantomData,
@@ -12,6 +13,7 @@ use core::{
 use getset::CopyGetters;
 use std::{
     collections::VecDeque,
+    io::ErrorKind,
     os::unix::io::RawFd,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -156,9 +158,13 @@ impl MethodImpl for Mmap {
     fn init(buffer: &Buffer, fd: RawFd) -> Result<*mut u8> {
         use nix::sys::mman::{mmap, MapFlags, ProtFlags};
 
+        let length = NonZeroUsize::new(buffer.length as _).ok_or_else(|| {
+            Error::new(ErrorKind::InvalidData, "driver reported zero-length buffer")
+        })?;
+
         unsafe_call!(mmap(
             None,
-            NonZeroUsize::new(buffer.length as _).unwrap(),
+            length,
             ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
             MapFlags::MAP_SHARED,
             fd,
@@ -205,6 +211,12 @@ impl MethodImpl for UserPtr {
 
 struct BufferState<Met: Method> {
     pointer: *mut u8,
+    /// Length of the mapping created for this buffer
+    ///
+    /// Recorded once when the buffer is queried and never changed afterwards. The
+    /// `Buffer` below is replaced by the one the driver returns on every dequeue,
+    /// so its `length` and `bytes_used` are not trusted to describe the mapping.
+    mapped_len: usize,
     buffer: Internal<Buffer>,
     _phantom: PhantomData<Met>,
 }
@@ -228,9 +240,11 @@ impl<Met: Method> core::ops::DerefMut for BufferState<Met> {
 impl<Met: Method> BufferState<Met> {
     fn new(fd: RawFd, buffer: Internal<Buffer>) -> Result<Self> {
         let pointer = Met::init(&buffer, fd)?;
+        let mapped_len = buffer.length as usize;
 
         let data = Self {
             pointer,
+            mapped_len,
             buffer,
             _phantom: PhantomData,
         };
@@ -252,11 +266,27 @@ impl<Met: Method> BufferState<Met> {
     fn mark_dequeued(&mut self) {
         self.buffer.mark_dequeued()
     }
+
+    /// Number of used bytes which is safe to access
+    ///
+    /// The driver reported `bytes_used` bounded by the mapped length.
+    fn len(&self) -> usize {
+        clamp_len(self.buffer.bytes_used, self.mapped_len)
+    }
+}
+
+/// Bound a driver reported size by the length of the mapping
+fn clamp_len(reported: u32, mapped_len: usize) -> usize {
+    (reported as usize).min(mapped_len)
 }
 
 impl<Met: Method> Drop for BufferState<Met> {
     fn drop(&mut self) {
-        Met::done(&self.buffer, self.pointer)
+        // the driver may have returned a different `length` on dequeue,
+        // but the original mapping must be released with its own length
+        let mut buffer = *self.buffer;
+        buffer.length = self.mapped_len as _;
+        Met::done(&buffer, self.pointer)
     }
 }
 
@@ -428,15 +458,33 @@ impl<Dir, Met: Method> Internal<QueueData<Dir, Met>> {
     fn dequeue(&self, fd: RawFd) -> Result<BufferRef<Dir, Met>> {
         let mut buffer = Internal::<Buffer>::new(*self.buffer_type, Met::MEMORY, 0);
         buffer.dequeue(fd)?;
+        self.claim(buffer)
+    }
+
+    /// Take over a buffer which was returned by the driver
+    ///
+    /// The index comes from the driver, so it is validated rather than trusted.
+    fn claim(&self, buffer: Internal<Buffer>) -> Result<BufferRef<Dir, Met>> {
         let index = buffer.index as usize;
-        let buffer_ref = &self.buffers[index];
-        if Ref::strong_count(buffer_ref) == 1 {
-            buffer_ref.lock().reuse(buffer);
-            self.dequeued.lock().push_back(index as _);
-            Ok(BufferRef::new(buffer_ref))
-        } else {
-            unreachable!();
+        let buffer_ref = self.buffers.get(index).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "driver returned buffer index {} out of range (queue has {} buffers)",
+                    index,
+                    self.buffers.len()
+                ),
+            )
+        })?;
+        if Ref::strong_count(buffer_ref) != 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("driver returned buffer {} which is still in use", index),
+            ));
         }
+        buffer_ref.lock().reuse(buffer);
+        self.dequeued.lock().push_back(index as _);
+        Ok(BufferRef::new(buffer_ref))
     }
 
     /// Get next buffer to read or write
@@ -540,6 +588,7 @@ impl<'r, Met: Method> core::ops::DerefMut for BufferData<'r, Out, Met> {
 
 impl<'r, Dir, Met: Method> AsRef<[u8]> for BufferData<'r, Dir, Met> {
     fn as_ref(&self) -> &[u8] {
+        // `len()` never exceeds the mapped length
         unsafe { core::slice::from_raw_parts(self.data.pointer, self.len()) }
     }
 }
@@ -556,29 +605,233 @@ impl<'r, Met: Method> BufferData<'r, Out, Met> {
     /// New size should be less than or equal to capacity.
     /// If new size greater than capacity it will be set to be equal to capacity.
     pub fn set_len(&mut self, len: usize) {
-        self.data.buffer.bytes_used = self.data.buffer.length.min(len as _);
+        self.data.buffer.bytes_used = len.min(self.data.mapped_len) as _;
     }
 }
 
 impl<'r, Dir, Met: Method> BufferData<'r, Dir, Met> {
     /// Check no used bytes in buffer
     pub fn is_empty(&self) -> bool {
-        self.data.buffer.bytes_used == 0
+        self.data.len() == 0
     }
 
     /// Get used data of buffer in bytes
+    ///
+    /// The value reported by the driver (`bytes_used`) is clamped to the
+    /// [capacity](Self::capacity), so it is always safe to use as a slice length.
+    /// The raw driver value is still available through `Buffer::bytes_used`.
     pub fn len(&self) -> usize {
-        self.data.buffer.bytes_used as _
+        self.data.len()
     }
 
     /// Get available buffer capacity in bytes
+    ///
+    /// This is the length of the memory mapping which was made when the queue
+    /// was created. It does not change when the driver reports a different
+    /// `length` on dequeue.
     pub fn capacity(&self) -> usize {
-        self.data.buffer.length as _
+        self.data.mapped_len
     }
 }
 
 impl<'r, Dir, Met: Method> core::fmt::Display for BufferData<'r, Dir, Met> {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         self.data.buffer.as_ref().fmt(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Lengths which were passed to `Heap::done`
+        static RELEASED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Zero filled heap memory instead of a device mapping
+    #[derive(Debug, Clone, Copy)]
+    struct Heap;
+
+    impl Method for Heap {
+        const MEMORY: Memory = Memory::UserPtr;
+    }
+
+    impl MethodImpl for Heap {
+        fn init(buffer: &Buffer, _fd: RawFd) -> Result<*mut u8> {
+            let data = vec![0xa5u8; buffer.length as usize].into_boxed_slice();
+            Ok(Box::into_raw(data) as *mut u8)
+        }
+
+        fn done(buffer: &Buffer, pointer: *mut u8) {
+            RELEASED.with(|released| released.borrow_mut().push(buffer.length as usize));
+            let slice = core::ptr::slice_from_raw_parts_mut(pointer, buffer.length as usize);
+            drop(unsafe { Box::from_raw(slice) });
+        }
+    }
+
+    fn buffer(index: u32, length: u32, bytes_used: u32) -> Internal<Buffer> {
+        let mut buffer = Internal::<Buffer>::new(BufferType::VideoCapture, Memory::UserPtr, index);
+        buffer.length = length;
+        buffer.bytes_used = bytes_used;
+        buffer
+    }
+
+    /// Queue of `count` buffers mapped with `length` bytes each
+    fn queue<Dir>(count: u32, length: u32) -> Internal<QueueData<Dir, Heap>> {
+        let buffers = (0..count)
+            .map(|index| {
+                let state = BufferState::<Heap>::new(-1, buffer(index, length, 0)).unwrap();
+                Ref::new(Mut::new(state))
+            })
+            .collect();
+
+        QueueData {
+            buffers,
+            dequeued: Mut::new(VecDeque::new()),
+            on: AtomicBool::new(false),
+            buffer_type: BufferType::VideoCapture.into(),
+            _phantom: PhantomData,
+        }
+        .into()
+    }
+
+    #[test]
+    fn clamp_len_bounds_reported_size() {
+        assert_eq!(clamp_len(0, 16), 0);
+        assert_eq!(clamp_len(15, 16), 15);
+        assert_eq!(clamp_len(16, 16), 16);
+        assert_eq!(clamp_len(17, 16), 16);
+        assert_eq!(clamp_len(u32::MAX, 16), 16);
+        assert_eq!(clamp_len(1, 0), 0);
+    }
+
+    #[test]
+    fn bytes_used_above_mapped_len_is_clamped() {
+        let queue = queue::<In>(2, 16);
+
+        let buf = queue.claim(buffer(1, 16, 4096)).unwrap();
+        let data = buf.lock();
+
+        assert_eq!(data.len(), 16);
+        assert_eq!(data.capacity(), 16);
+        assert_eq!(data.as_ref().len(), 16);
+        assert!(!data.is_empty());
+        // the raw driver value stays visible
+        assert_eq!(data.bytes_used(), 4096);
+    }
+
+    #[test]
+    fn bytes_used_within_mapped_len_is_kept() {
+        let queue = queue::<In>(1, 16);
+
+        let buf = queue.claim(buffer(0, 16, 5)).unwrap();
+        let data = buf.lock();
+
+        assert_eq!(data.len(), 5);
+        assert_eq!(data.as_ref(), &[0xa5; 5]);
+    }
+
+    #[test]
+    fn mapped_len_survives_dequeue_with_different_length() {
+        let queue = queue::<In>(1, 16);
+
+        // driver reports a larger `length` than was mapped
+        let buf = queue.claim(buffer(0, 1 << 20, 1 << 20)).unwrap();
+        let data = buf.lock();
+
+        assert_eq!(data.capacity(), 16);
+        assert_eq!(data.len(), 16);
+        assert_eq!(data.as_ref().len(), 16);
+    }
+
+    #[test]
+    fn zero_mapped_len_never_yields_data() {
+        let queue = queue::<In>(1, 0);
+
+        let buf = queue.claim(buffer(0, 0, 8)).unwrap();
+        let data = buf.lock();
+
+        assert_eq!(data.len(), 0);
+        assert!(data.is_empty());
+        assert!(data.as_ref().is_empty());
+    }
+
+    #[test]
+    fn set_len_is_bounded_by_mapped_len() {
+        let queue = queue::<Out>(1, 16);
+
+        let buf = queue.claim(buffer(0, 4096, 0)).unwrap();
+        let mut data = buf.lock();
+
+        data.set_len(4096);
+        assert_eq!(data.bytes_used(), 16);
+        assert_eq!(data.len(), 16);
+        assert_eq!(data.as_mut().len(), 16);
+
+        data.set_len(3);
+        assert_eq!(data.len(), 3);
+    }
+
+    #[test]
+    fn out_of_range_index_is_an_error() {
+        let queue = queue::<In>(2, 16);
+
+        for index in [2, 3, u32::MAX] {
+            let err = queue.claim(buffer(index, 16, 0)).err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        }
+        assert!(queue.dequeued.lock().is_empty());
+    }
+
+    #[test]
+    fn referenced_buffer_is_an_error() {
+        let queue = queue::<In>(2, 16);
+
+        let held = queue.claim(buffer(0, 16, 1)).unwrap();
+        queue.dequeued.lock().clear();
+
+        let err = queue.claim(buffer(0, 16, 2)).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        // neither the state nor the dequeued list was touched
+        assert_eq!(held.lock().len(), 1);
+        assert!(queue.dequeued.lock().is_empty());
+
+        // other buffers are still usable and the held one is claimable after release
+        queue.claim(buffer(1, 16, 0)).unwrap();
+        drop(held);
+        queue.claim(buffer(0, 16, 2)).unwrap();
+    }
+
+    #[test]
+    fn claim_marks_buffer_dequeued() {
+        let queue = queue::<In>(2, 16);
+
+        queue.claim(buffer(1, 16, 0)).unwrap();
+
+        assert_eq!(
+            queue.dequeued.lock().iter().copied().collect::<Vec<_>>(),
+            [1]
+        );
+    }
+
+    #[test]
+    fn mapping_is_released_with_original_length() {
+        RELEASED.with(|released| released.borrow_mut().clear());
+
+        {
+            let queue = queue::<In>(1, 16);
+            drop(queue.claim(buffer(0, 4096, 0)).unwrap());
+        }
+
+        assert_eq!(RELEASED.with(|released| released.borrow().clone()), [16]);
+    }
+
+    #[test]
+    fn mmap_rejects_zero_length_buffer() {
+        let err = Mmap::init(&buffer(0, 0, 0), -1).unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 }
