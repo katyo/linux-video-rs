@@ -475,9 +475,10 @@ impl<Dir, Met: Method> Internal<QueueData<Dir, Met>> {
 
     /// Take over a buffer which was returned by the driver
     ///
-    /// The index comes from the driver, so it is bounds checked and must not be
-    /// held by the user rather than trusted. A driver returning a buffer which
-    /// was not queued is not detected.
+    /// The index comes from the driver, so it is checked to be in range and not
+    /// referenced by the user rather than trusted. A driver returning a buffer
+    /// which was not queued is not detected.
+    ///
     /// On error the queue state is left untouched: the driver already gave the
     /// buffer back, but it is not tracked as dequeued.
     fn claim(&self, buffer: Internal<Buffer>) -> Result<BufferRef<Dir, Met>> {
