@@ -258,12 +258,18 @@ impl<Met: Method> BufferState<Met> {
         self.buffer.queue(fd)
     }
 
+    /// Replace the `length` returned by the driver with the mapped one
+    ///
+    /// The driver value is not trusted: the driver must be told the size of the
+    /// memory which is really owned (e.g. userptr buffers are written by the
+    /// driver up to this length) and the mapping must be released with it.
+    fn restore_len(&mut self) {
+        self.buffer.length = self.mapped_len as _;
+    }
+
     /// Update buffer before enqueueing
     fn prepare(&mut self) {
-        // the `length` returned by the driver on dequeue is not trusted: the
-        // driver must be told the size of the memory which is really owned
-        // (e.g. userptr buffers are written by the driver up to this length)
-        self.buffer.length = self.mapped_len as _;
+        self.restore_len();
         // update buffer data
         Met::update(&mut self.buffer, self.pointer);
     }
@@ -291,11 +297,8 @@ fn clamp_len(reported: u32, mapped_len: usize) -> usize {
 
 impl<Met: Method> Drop for BufferState<Met> {
     fn drop(&mut self) {
-        // the driver may have returned a different `length` on dequeue,
-        // but the original mapping must be released with its own length
-        let mut buffer = *self.buffer;
-        buffer.length = self.mapped_len as _;
-        Met::done(&buffer, self.pointer)
+        self.restore_len();
+        Met::done(&self.buffer, self.pointer)
     }
 }
 
@@ -848,7 +851,8 @@ mod tests {
 
         let mut state = queue.buffers[0].lock();
         assert_eq!(state.length(), 1 << 20);
-        state.prepare();
+        // the queue call itself fails on the invalid descriptor, after the update
+        assert!(state.enqueue(-1).is_err());
         assert_eq!(state.length(), 16);
     }
 
